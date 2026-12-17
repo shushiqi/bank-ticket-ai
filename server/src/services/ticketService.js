@@ -26,8 +26,8 @@ const TicketAnalysisSchema = z.object({
     .describe("建议人工核查的事项"),
 });
 
-// 2. 创建 Xing4.1 模型
-const model = new ChatOpenAI({
+// 2. 创建 Xing4.1 模型（聊天功能复用同一个模型实例）
+export const model = new ChatOpenAI({
   apiKey: process.env.XING_API_KEY,
   model: process.env.XING_MODEL,
   temperature: 0.2,

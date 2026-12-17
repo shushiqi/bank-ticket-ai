@@ -156,16 +156,24 @@ code {
   }
 }
 
+html,
+body,
 #app {
-  width: 1126px;
-  max-width: 100%;
-  margin: 0 auto;
-  text-align: center;
-  border-inline: 1px solid var(--border);
-  min-height: 100svh;
+  height: 100%;
+}
+
+/* 移动端地址栏收起/展开时跟随可视区域（不支持时回退到 100%） */
+@supports (height: 100dvh) {
+  html,
+  body,
+  #app {
+    height: 100dvh;
+  }
+}
+
+#app {
   display: flex;
   flex-direction: column;
-  box-sizing: border-box;
 }
 
 #center {

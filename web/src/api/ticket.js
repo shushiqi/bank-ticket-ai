@@ -7,13 +7,7 @@
  * @Description: 这是默认设置,请设置`customMade`, 打开koroFileHeader查看配置 进行设置: https://github.com/OBKoro1/koro1FileHeader/wiki/%E9%85%8D%E7%BD%AE
  */
 
-import axios from 'axios'
-
-// 创建 Axios 实例
-const request = axios.create({
-  baseURL: '/api',
-  timeout: 60000,
-})
+import request from './request.js'
 
 // 分析银行工单
 export function analyzeTicket(ticket) {

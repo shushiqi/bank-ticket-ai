@@ -11,6 +11,7 @@ import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import ticketRouter from "./routes/ticket.js";
+import chatRouter from "./routes/chat.js";
 
 // 1. 创建 Express 应用
 const app = express();
@@ -21,6 +22,7 @@ app.use(express.json());
 
 // 3. 注册业务路由
 app.use("/api/tickets", ticketRouter);
+app.use("/api/chat", chatRouter);
 
 // 4. 获取端口
 const PORT = process.env.PORT || 3000;
