@@ -1,12 +1,13 @@
 <script setup>
 // 聊天主页面：统一管理对话列表、当前对话、消息、输入、loading、错误等状态
 import { ref, onMounted, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import {
   createConversation,
   getConversations,
   getConversationDetail,
-  sendMessage,
   deleteConversation,
+  sendMessageStream,
 } from '../api/chat.js'
 import ChatSidebar from '../components/chat/ChatSidebar.vue'
 import ChatWindow from '../components/chat/ChatWindow.vue'
@@ -21,17 +22,28 @@ const currentConversation = ref(null)
 const messages = ref([])
 // 输入内容（成功发送后清空，失败时保留方便重新发送）
 const inputContent = ref('')
-// 列表加载中 / 发送中
+// 列表加载中
 const loading = ref(false)
-const sending = ref(false)
+// AI 正在生成（流式输出中）
+const generating = ref(false)
 // 发送或加载失败提示
 const error = ref('')
 
 // 最近请求序号：防止快速切换对话时，旧请求返回后覆盖当前会话数据
 let requestSeq = 0
 
-// 窄屏下侧边栏抽屉是否展开（仅布局状态）
-const sidebarOpen = ref(false)
+// 新建对话请求状态锁：防止连续点击产生重复创建
+const isCreatingConversation = ref(false)
+
+// 当前流式生成的 AbortController（供停止生成使用）
+let stopAbortController = null
+
+// 侧边栏显隐状态：桌面端控制侧边栏显隐，窄屏控制抽屉开关；刷新后保留
+const SIDEBAR_KEY = 'bank-ticket-ai:sidebar-open'
+const savedSidebar = localStorage.getItem(SIDEBAR_KEY)
+const sidebarOpen = ref(
+  savedSidebar === null ? window.innerWidth > 768 : savedSidebar === 'true'
+)
 
 // 刷新后恢复最近一次选中的对话
 const STORAGE_KEY = 'bank-ticket-ai:current-conversation'
@@ -64,7 +76,8 @@ async function loadConversations() {
 async function selectConversation(id) {
   const seq = ++requestSeq
   currentConversationId.value = id
-  sidebarOpen.value = false
+  // 窄屏下选择对话后收起抽屉；桌面端保持侧边栏显示
+  if (window.innerWidth <= 768) sidebarOpen.value = false
   currentConversation.value = null
   messages.value = []
   error.value = ''
@@ -82,7 +95,23 @@ async function selectConversation(id) {
 }
 
 // 新建对话并进入空白聊天页
+// 流程：状态锁 -> 全局空白对话检查（整个列表） -> 加锁 -> 创建 -> 释放锁
 async function handleCreateConversation() {
+  // 第一步：创建状态锁
+  if (isCreatingConversation.value) return
+
+  // 第二步：全局检查整个对话列表，存在任何未使用的空白对话则拦截
+  const hasEmptyConversation = conversationList.value.some(
+    (item) => (item.messageCount ?? 0) === 0
+  )
+  if (hasEmptyConversation) {
+    ElMessage.warning('当前存在未使用的对话，请先发送消息后再新建对话。')
+    return
+  }
+
+  // 第三步：发起异步请求之前立即加锁
+  isCreatingConversation.value = true
+
   try {
     const response = await createConversation()
     const conversation = response.data.data
@@ -90,7 +119,10 @@ async function handleCreateConversation() {
     await selectConversation(conversation.id)
   } catch (err) {
     console.error('新建对话失败：', err)
-    error.value = '新建对话失败，请稍后重试'
+    ElMessage.error('创建对话失败，请稍后重试。')
+  } finally {
+    // 第五步：无论成功失败都释放状态锁
+    isCreatingConversation.value = false
   }
 }
 
@@ -116,62 +148,108 @@ async function handleDeleteConversation(id) {
   }
 }
 
-// 发送消息：乐观展示用户消息 -> 请求 -> 追加 AI 回复；失败时移除乐观消息并提示
+// 发送消息（SSE 流式）：乐观展示用户消息与生成中的 AI 消息，token 实时追加
 async function handleSendMessage(content) {
   const conversationId = currentConversationId.value
-  if (!conversationId || sending.value) return
+  if (!conversationId || generating.value) return
 
   const seq = requestSeq
-  sending.value = true
+  generating.value = true
   error.value = ''
+  stopAbortController = new AbortController()
 
-  // 乐观展示用户消息；请求失败时移除，避免刷新后同一条消息重复显示
+  // 乐观展示用户消息与一条生成中的 AI 消息（所有 token 追加到同一条）
   const optimisticId = Date.now()
   const optimisticUserMessage = { id: optimisticId, role: 'user', content }
-  messages.value.push(optimisticUserMessage)
+  const optimisticAiMessage = { id: optimisticId + 1, role: 'assistant', content: '', generating: true }
+  messages.value.push(optimisticUserMessage, optimisticAiMessage)
+
+  // 用户消息即将持久化，立即同步列表消息数（保持空白对话判断与数据库一致）
+  const listItem = findListItem(conversationId)
+  if (listItem) {
+    listItem.messageCount = (listItem.messageCount ?? 0) + 1
+  }
+  if (currentConversation.value && listItem) {
+    currentConversation.value = { ...currentConversation.value, messageCount: listItem.messageCount }
+  }
 
   try {
-    const response = await sendMessage(conversationId, content)
-    if (seq !== requestSeq) return
+    await sendMessageStream({
+      conversationId,
+      content,
+      signal: stopAbortController.signal,
+      onToken: (text) => {
+        if (seq !== requestSeq) return
+        // 追加到当前生成中的 AI 消息，不新增消息
+        const aiMessage = messages.value[messages.value.length - 1]
+        if (aiMessage && aiMessage.role === 'assistant' && aiMessage.generating) {
+          aiMessage.content += text
+        }
+      },
+      onDone: (payload) => {
+        if (seq !== requestSeq) return
 
-    const { userMessage, assistantMessage } = response.data.data
+        // 用服务端返回的真实消息 ID 替换乐观的 AI 消息
+        const index = messages.value.findIndex((m) => m.id === optimisticAiMessage.id)
+        if (index >= 0) {
+          messages.value[index] = {
+            id: payload.messageId,
+            role: 'assistant',
+            content: messages.value[index].content,
+            generating: false,
+          }
+        }
 
-    // 用服务端返回的真实消息替换乐观消息
-    const index = messages.value.findIndex((m) => m.id === optimisticId)
-    if (index >= 0) messages.value[index] = userMessage
-    messages.value.push(assistantMessage)
-
-    // 同步左侧列表：首次发送时用首条消息生成标题，并更新更新时间
-    const listItem = findListItem(conversationId)
-    if (listItem) {
-      if (listItem.title === '新建对话') {
-        listItem.title = makeTitle(content)
-      }
-      listItem.updatedAt = new Date().toISOString()
-    }
-    if (currentConversation.value && listItem) {
-      currentConversation.value = {
-        ...currentConversation.value,
-        title: listItem.title,
-      }
-    }
-    // 发送成功后清空输入框
-    inputContent.value = ''
-  } catch (err) {
-    if (seq !== requestSeq) return
-    console.error('发送消息失败：', err)
-    // 用户消息已保留在服务端，移除乐观展示，方便重新发送
-    messages.value = messages.value.filter((m) => m.id !== optimisticId)
-    error.value = err.response?.data?.message || '发送失败，请稍后重试'
+        // 同步左侧列表：首次发送生成标题、AI 回复计入消息数
+        if (listItem) {
+          if (listItem.title === '新建对话') {
+            listItem.title = makeTitle(content)
+          }
+          listItem.messageCount = (listItem.messageCount ?? 0) + 1
+          listItem.updatedAt = new Date().toISOString()
+        }
+        if (currentConversation.value && listItem) {
+          currentConversation.value = {
+            ...currentConversation.value,
+            title: listItem.title,
+            messageCount: listItem.messageCount,
+          }
+        }
+        // 生成成功后清空输入框
+        inputContent.value = ''
+      },
+      onError: (message) => {
+        if (seq !== requestSeq) return
+        console.error('发送消息失败：', message)
+        // 用户消息已保留在服务端；移除乐观展示的两条消息，避免刷新后重复显示
+        messages.value = messages.value.filter(
+          (m) => m.id !== optimisticId && m.id !== optimisticAiMessage.id
+        )
+        error.value = message
+      },
+    })
   } finally {
-    sending.value = false
+    if (seq === requestSeq) {
+      generating.value = false
+      stopAbortController = null
+    }
   }
+}
+
+// 停止生成：中断前端读取并通知后端取消模型流
+function handleStopGeneration() {
+  stopAbortController?.abort()
 }
 
 // 持久化最近选中的对话 ID（刷新后恢复）
 watch(currentConversationId, (id) => {
   if (id) localStorage.setItem(STORAGE_KEY, String(id))
   else localStorage.removeItem(STORAGE_KEY)
+})
+
+// 持久化侧边栏显隐状态（刷新后保留）
+watch(sidebarOpen, (open) => {
+  localStorage.setItem(SIDEBAR_KEY, String(open))
 })
 
 // 页面加载：获取对话列表，并恢复最近一次选中的有效对话
@@ -190,9 +268,10 @@ onMounted(async () => {
 <template>
   <div class="chat-layout">
     <ChatSidebar
-      :class="{ 'is-open': sidebarOpen }"
+      :class="{ 'is-open': sidebarOpen, 'is-collapsed': !sidebarOpen }"
       :conversations="conversationList"
       :active-id="currentConversationId"
+      :creating="isCreatingConversation"
       @create="handleCreateConversation"
       @select="selectConversation"
       @delete="handleDeleteConversation"
@@ -202,9 +281,11 @@ onMounted(async () => {
       v-model="inputContent"
       :conversation="currentConversation"
       :messages="messages"
-      :sending="sending"
+      :generating="generating"
       :error="error"
+      :sidebar-open="sidebarOpen"
       @send="handleSendMessage"
+      @stop="handleStopGeneration"
       @toggle-sidebar="sidebarOpen = !sidebarOpen"
     />
   </div>

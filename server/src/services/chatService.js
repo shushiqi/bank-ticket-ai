@@ -101,3 +101,43 @@ export async function sendChatMessage(conversationId, content) {
 
   return { userMessage, assistantMessage };
 }
+
+// 流式发送消息：读取历史 -> 保存用户消息 -> 模型流式生成（实时回调）-> 保存完整 AI 回复
+// onToken: 每收到一个文本块回调；signal: AbortSignal，客户端取消时中断模型流
+export async function streamChatMessage(conversationId, content, { onToken, signal } = {}) {
+  // 1. 先读取历史消息（不包含本次尚未保存的用户消息）
+  const history = getRecentMessages(conversationId);
+
+  // 2. 保存用户消息（模型调用失败或取消时保留，供后续重试）
+  const userMessage = saveMessage(conversationId, "user", content);
+
+  // 3. 首次发送消息时，用首条消息生成标题（后续不再覆盖）
+  if (history.length === 0) {
+    updateConversationTitle(conversationId, makeTitle(content));
+  }
+
+  // 4. 组装上下文并流式调用 Xing4.1（signal 支持官方 AbortSignal 取消）
+  const messages = buildChatMessages(history, content);
+  const stream = await model.stream(messages, { signal });
+
+  // 5. 逐块提取文本，实时推送前端，并累计完整回复
+  let fullText = "";
+  for await (const chunk of stream) {
+    const text = extractText(chunk?.content);
+    if (text) {
+      fullText += text;
+      if (typeof onToken === "function") onToken(text);
+    }
+  }
+
+  // 6. 正常完成后才保存完整 AI 回复（异常/取消时不保存部分内容）
+  const replyText = fullText.trim();
+  if (!replyText) {
+    throw new Error("模型返回内容为空");
+  }
+
+  const assistantMessage = saveMessage(conversationId, "assistant", replyText);
+  touchConversation(conversationId);
+
+  return { userMessage, assistantMessage };
+}

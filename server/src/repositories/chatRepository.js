@@ -23,6 +23,7 @@ function toConversation(row) {
     title: row.title,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    messageCount: row.message_count ?? 0,
   };
 }
 
@@ -50,13 +51,14 @@ export function createConversation(title = "新建对话") {
   return getConversationById(Number(result.lastInsertRowid));
 }
 
-// 对话列表（按最近更新时间倒序，不含消息内容）
+// 对话列表（按最近更新时间倒序，不含消息内容；附带各对话的消息数量用于前端判断空白对话）
 export function listConversations() {
   const rows = db
     .prepare(
-      `SELECT id, title, created_at, updated_at
-       FROM conversations
-       ORDER BY updated_at DESC, id DESC`
+      `SELECT c.id, c.title, c.created_at, c.updated_at,
+              (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+       FROM conversations c
+       ORDER BY c.updated_at DESC, c.id DESC`
     )
     .all();
 

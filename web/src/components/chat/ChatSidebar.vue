@@ -6,6 +6,7 @@ import { Delete } from '@element-plus/icons-vue'
 const props = defineProps({
   conversations: { type: Array, default: () => [] },
   activeId: { type: Number, default: null },
+  creating: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['create', 'select', 'delete'])
@@ -28,7 +29,13 @@ function handleDelete(conversation) {
       <span class="app-name">银行工单智能助手</span>
     </div>
 
-    <el-button class="new-btn" type="primary" @click="emit('create')">
+    <el-button
+      class="new-btn"
+      type="primary"
+      :loading="creating"
+      :disabled="creating"
+      @click="emit('create')"
+    >
       新建对话
     </el-button>
 
@@ -133,6 +140,13 @@ function handleDelete(conversation) {
   font-size: 12px;
   color: #b3b3b8;
   border-top: 1px solid #e5e4e7;
+}
+
+/* 桌面：收起时完全隐藏，聊天区自动占满剩余空间 */
+@media (min-width: 769px) {
+  .chat-sidebar.is-collapsed {
+    display: none;
+  }
 }
 
 /* 中等屏幕：缩窄侧边栏 */
