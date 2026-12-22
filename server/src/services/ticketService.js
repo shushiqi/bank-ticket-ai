@@ -2,6 +2,7 @@
 import { ChatOpenAI } from "@langchain/openai";
 import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { z } from "zod";
+import * as aiLog from "./aiLogService.js";
 
 // 1. 定义 AI 输出的数据结构
 const TicketAnalysisSchema = z.object({
@@ -76,15 +77,95 @@ const structuredModel = model.withStructuredOutput(
   }
 );
 
-// 5. 组合 Prompt 和模型
-const chain = prompt.pipe(structuredModel);
+// 5. 组合 Prompt 和模型（chain.invoke 等价于先 prompt.invoke 再 structuredModel.invoke，
+//    此处拆分两步，以便记录实际发送给模型的消息结构）
+export async function analyzeTicket(ticket, { runId } = {}) {
+  // 外部传入 runId 时由调用方（路由）负责 Run 生命周期；否则本服务自建自管
+  const ownRun = !runId;
+  const activeRunId = runId || aiLog.startRun({ requestType: "ticket_analysis", input: ticket });
 
-// 6. 暴露工单分析方法
-export async function analyzeTicket(ticket) {
-  const result = await chain.invoke({
-    ticket,
+  aiLog.logEvent(activeRunId, {
+    eventType: "request",
+    eventName: "request.received",
+    content: { contentLength: ticket.length },
+  });
+  aiLog.logEvent(activeRunId, {
+    eventType: "request",
+    eventName: "request.validated",
+    content: { contentLength: ticket.length },
   });
 
-  // 再进行一次服务端数据校验
-  return TicketAnalysisSchema.parse(result);
+  try {
+    // 1. 构建 Prompt：记录实际提交给模型的消息结构（System + Human 工单）
+    const promptMessages = await prompt.invoke({ ticket });
+    aiLog.logEvent(activeRunId, {
+      eventType: "prompt",
+      eventName: "prompt.built",
+      content: {
+        messageCount: promptMessages.length,
+        messages: aiLog.serializeMessages(promptMessages),
+      },
+    });
+
+    // 2. 调用 Xing4.1 结构化输出
+    aiLog.logEvent(activeRunId, {
+      eventType: "model",
+      eventName: "model.started",
+      content: { model: aiLog.getModelName() },
+    });
+
+    const modelStartedAt = Date.now();
+    let result;
+    try {
+      result = await structuredModel.invoke(promptMessages);
+    } catch (error) {
+      aiLog.logEvent(activeRunId, {
+        eventType: "model",
+        eventName: "model.error",
+        content: {
+          error: error?.message || String(error),
+          elapsedMs: Date.now() - modelStartedAt,
+        },
+      });
+      throw error;
+    }
+
+    aiLog.logEvent(activeRunId, {
+      eventType: "model",
+      eventName: "model.completed",
+      content: { elapsedMs: Date.now() - modelStartedAt },
+    });
+
+    // 3. 服务端结构化校验（Zod）
+    let parsed;
+    try {
+      parsed = TicketAnalysisSchema.parse(result);
+      aiLog.logEvent(activeRunId, {
+        eventType: "result",
+        eventName: "structured.parse",
+        content: { success: true },
+      });
+    } catch (error) {
+      aiLog.logEvent(activeRunId, {
+        eventType: "result",
+        eventName: "structured.parse",
+        content: {
+          success: false,
+          error: error?.message || String(error),
+        },
+      });
+      throw error;
+    }
+
+    if (ownRun) {
+      aiLog.completeRun(activeRunId, { output: parsed });
+    }
+
+    return parsed;
+  } catch (error) {
+    if (ownRun) {
+      aiLog.failRun(activeRunId, error);
+    }
+    throw error;
+  }
 }

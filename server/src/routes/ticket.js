@@ -1,6 +1,7 @@
 
 import express from "express";
 import { analyzeTicket } from "../services/ticketService.js";
+import * as aiLog from "../services/aiLogService.js";
 import {
   saveTicket,
   listTickets,
@@ -17,8 +18,10 @@ function parseId(raw) {
   return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-// 1. 分析工单并保存结果（保持原有接口兼容）
+// 1. 分析工单并保存结果（保持原有接口兼容；全程记录 AI 执行日志）
 router.post("/analyze", async (req, res) => {
+  let runId = null;
+
   try {
     const { ticket } = req.body;
 console.log("收到的工单内容：", ticket);
@@ -33,10 +36,27 @@ console.log("工单内容长度：", ticket.length);
       });
     }
 
-    const analysis = await analyzeTicket(ticket.trim());
+    const trimmed = ticket.trim();
+
+    // 创建 AI 执行日志 Run（requestType: ticket_analysis）
+    runId = aiLog.startRun({
+      requestType: "ticket_analysis",
+      input: trimmed,
+    });
+
+    const analysis = await analyzeTicket(trimmed, { runId });
 
     // AI 分析成功后持久化到 SQLite
-    saveTicket(ticket.trim(), analysis);
+    const saved = saveTicket(trimmed, analysis);
+    aiLog.logEvent(runId, {
+      eventType: "persistence",
+      eventName: "ticket.saved",
+      content: { ticketId: saved.id },
+    });
+    aiLog.completeRun(runId, {
+      output: analysis,
+      metadata: { ticketId: saved.id },
+    });
 
     res.json({
       success: true,
@@ -44,6 +64,10 @@ console.log("工单内容长度：", ticket.length);
     });
   } catch (error) {
     console.error("工单分析失败：", error);
+
+    if (runId) {
+      aiLog.failRun(runId, error);
+    }
 
     res.status(500).json({
       success: false,
@@ -119,8 +143,10 @@ router.delete("/:id", (req, res) => {
   }
 });
 
-// 5. 重新分析工单（根据历史原文重新调用模型，更新原分析结果）
+// 5. 重新分析工单（根据历史原文重新调用模型，更新原分析结果；独立 Run 记录本次执行）
 router.post("/:id/reanalyze", async (req, res) => {
+  let runId = null;
+
   try {
     const id = parseId(req.params.id);
     const existing = id ? getTicketById(id) : null;
@@ -132,8 +158,25 @@ router.post("/:id/reanalyze", async (req, res) => {
       });
     }
 
-    const analysis = await analyzeTicket(existing.content);
+    // 创建本次重新分析的 AI 执行日志 Run
+    runId = aiLog.startRun({
+      requestType: "ticket_analysis",
+      input: existing.content,
+      metadata: { ticketId: id, reanalyze: true },
+    });
+
+    const analysis = await analyzeTicket(existing.content, { runId });
     const updated = updateTicketAnalysis(id, analysis);
+
+    aiLog.logEvent(runId, {
+      eventType: "persistence",
+      eventName: "ticket.saved",
+      content: { ticketId: updated.id, reanalyze: true },
+    });
+    aiLog.completeRun(runId, {
+      output: analysis,
+      metadata: { ticketId: updated.id, reanalyze: true },
+    });
 
     res.json({
       success: true,
@@ -141,6 +184,11 @@ router.post("/:id/reanalyze", async (req, res) => {
     });
   } catch (error) {
     console.error("工单重新分析失败：", error);
+
+    if (runId) {
+      aiLog.failRun(runId, error);
+    }
+
     res.status(500).json({
       success: false,
       message: "工单重新分析失败，请稍后重试",
