@@ -2,7 +2,7 @@
  * 聊天接口封装
  * 返回字段与后端响应保持一致（success / data / message），错误向上抛出，不吞掉
  */
-import request from './request.js'
+import request, { API_BASE } from './request.js'
 
 // 新建对话
 export function createConversation() {
@@ -29,7 +29,7 @@ export function sendMessage(id, content) {
 export async function sendMessageStream({ conversationId, content, signal, onToken, onDone, onError }) {
   let response
   try {
-    response = await fetch(`/api/chat/conversations/${conversationId}/messages`, {
+    response = await fetch(`${API_BASE}/chat/conversations/${conversationId}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content }),

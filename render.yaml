@@ -1,0 +1,47 @@
+# Render 部署定义（可选：直接在 Dashboard 创建服务时使用本文件）
+# 用法：Render Dashboard → New + → 导入 GitHub 仓库时会自动识别 render.yaml
+#
+# 免费方案说明：
+# - Free Web Service 15 分钟无流量会休眠，首次访问需冷启动数秒
+# - 免费实例文件系统非持久化：SQLite 放 /tmp，实例重启/回收后数据重置（仅演示用途）
+# - 数据库不入库（server/.gitignore 已忽略 data/ 与 .env）
+
+services:
+  # 前端静态站点（构建产物）
+  # 注意：VITE_API_BASE_URL 在构建时注入，需先部署后端并拿到其公网 URL，
+  # 再在 Dashboard 设置该变量后重新部署前端（render.yaml 中 sync: false 便于手动填写）
+  - type: web
+    name: bank-ticket-ai-web
+    runtime: static
+    rootDirectory: web
+    buildCommand: npm install && npm run build
+    publishDirectory: dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        sync: false
+
+  # 后端 API + SSE 流式
+  - type: web
+    name: bank-ticket-ai-api
+    env: node
+    Plan: free
+    rootDirectory: server
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_PATH
+        value: /tmp/bank-ticket-ai.db
+      - key: AI_LOG_MODE
+        value: production
+      - key: FRONTEND_URL
+        sync: false
+      - key: XING_API_KEY
+        sync: false
+      - key: XING_BASE_URL
+        sync: false
+      - key: XING_MODEL
+        sync: false
