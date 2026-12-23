@@ -5,14 +5,16 @@ import { Delete } from '@element-plus/icons-vue'
 
 const props = defineProps({
   conversations: { type: Array, default: () => [] },
+  demoConversations: { type: Array, default: () => [] },
   activeId: { type: Number, default: null },
   creating: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['create', 'select', 'delete'])
 
-// 删除确认
+// 删除确认（示例会话不可删除，不触发删除）
 function handleDelete(conversation) {
+  if (conversation.isDemo) return
   ElMessageBox.confirm(`确定删除对话“${conversation.title}”吗？删除后不可恢复。`, '删除对话', {
     confirmButtonText: '删除',
     cancelButtonText: '取消',
@@ -40,19 +42,39 @@ function handleDelete(conversation) {
     </el-button>
 
     <div class="conversation-list">
-      <div
-        v-for="item in conversations"
-        :key="item.id"
-        class="conversation-item"
-        :class="{ active: item.id === activeId }"
-        @click="emit('select', item.id)"
-      >
-        <span class="title">{{ item.title }}</span>
-        <el-icon class="delete-icon" @click.stop="handleDelete(item)">
-          <Delete />
-        </el-icon>
+      <!-- 真实历史会话 -->
+      <template v-if="conversations.length > 0">
+        <div class="group-label">历史对话</div>
+        <div
+          v-for="item in conversations"
+          :key="item.id"
+          class="conversation-item"
+          :class="{ active: String(item.id) === String(activeId) }"
+          @click="emit('select', item.id)"
+        >
+          <span class="title">{{ item.title }}</span>
+          <el-icon class="delete-icon" @click.stop="handleDelete(item)">
+            <Delete />
+          </el-icon>
+        </div>
+      </template>
+
+      <!-- 示例会话（前端静态数据，不可删除） -->
+      <div class="demo-group">
+        <div class="group-label">示例会话</div>
+        <div
+          v-for="item in demoConversations"
+          :key="item.id"
+          class="conversation-item demo-item"
+          :class="{ active: String(item.id) === String(activeId) }"
+          @click="emit('select', item.id)"
+        >
+          <span class="title">{{ item.title }}</span>
+          <span class="demo-tag">示例</span>
+        </div>
       </div>
-      <div v-if="conversations.length === 0" class="empty-tip">
+
+      <div v-if="conversations.length === 0 && demoConversations.length === 0" class="empty-tip">
         暂无历史对话
       </div>
     </div>
@@ -133,6 +155,31 @@ function handleDelete(conversation) {
   font-size: 13px;
   color: #9b9ba0;
   text-align: center;
+}
+
+/* 分组标题与示例会话组 */
+.group-label {
+  padding: 12px 10px 4px;
+  font-size: 12px;
+  color: #9b9ba0;
+}
+
+.demo-group {
+  margin-top: 4px;
+}
+
+.demo-item {
+  cursor: default;
+}
+
+.demo-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #8a6d3b;
+  background: #f5ebd6;
+  border: 1px solid #e8d9b0;
+  border-radius: 4px;
+  padding: 1px 6px;
 }
 
 .sidebar-footer {

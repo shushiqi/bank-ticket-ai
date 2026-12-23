@@ -11,9 +11,12 @@ import {
 } from '../api/chat.js'
 import ChatSidebar from '../components/chat/ChatSidebar.vue'
 import ChatWindow from '../components/chat/ChatWindow.vue'
+import { demoConversations } from '../data/demoConversations.js'
 
-// 对话列表（按最近更新时间倒序，由后端排序）
+// 真实对话列表（按最近更新时间倒序，由后端排序）
 const conversationList = ref([])
+// 示例会话（前端静态数据，不参与新建/删除等真实操作）
+const demoConversationList = demoConversations
 // 当前对话 ID
 const currentConversationId = ref(null)
 // 当前对话基本信息
@@ -48,7 +51,20 @@ const sidebarOpen = ref(
 // 刷新后恢复最近一次选中的对话
 const STORAGE_KEY = 'bank-ticket-ai:current-conversation'
 
-// 从对话列表中查找指定对话
+// 从对话列表（含示例）中查找指定对话
+function findConversation(id) {
+  return (
+    conversationList.value.find((item) => item.id === id) ||
+    demoConversationList.find((item) => item.id === id)
+  )
+}
+
+// 是否为示例会话（以显式 isDemo 标记判断，不依赖 ID 前缀）
+function isDemoConversation(id) {
+  return !!findConversation(id)?.isDemo
+}
+
+// 从对话列表中查找真实对话（供发送/新建等真实操作使用）
 function findListItem(id) {
   return conversationList.value.find((item) => item.id === id)
 }
@@ -82,6 +98,14 @@ async function selectConversation(id) {
   messages.value = []
   error.value = ''
 
+  // 示例会话：只从本地静态数据读取，不请求后端
+  const demo = demoConversationList.find((item) => item.id === id)
+  if (demo) {
+    currentConversation.value = { ...demo }
+    messages.value = demo.messages
+    return
+  }
+
   try {
     const response = await getConversationDetail(id)
     if (seq !== requestSeq) return
@@ -94,40 +118,47 @@ async function selectConversation(id) {
   }
 }
 
-// 新建对话并进入空白聊天页
-// 流程：状态锁 -> 全局空白对话检查（整个列表） -> 加锁 -> 创建 -> 释放锁
-async function handleCreateConversation() {
-  // 第一步：创建状态锁
-  if (isCreatingConversation.value) return
+// 新建真实对话（供“新建对话”按钮与示例会话中发送消息共用）
+// 流程：状态锁 -> 全局空白真实对话检查 -> 加锁 -> 创建 -> 释放锁
+// 返回新建对话 ID；失败返回 null（输入内容保留，由调用方决定）
+async function createRealConversation() {
+  if (isCreatingConversation.value) return null
 
-  // 第二步：全局检查整个对话列表，存在任何未使用的空白对话则拦截
+  // 全局检查整个真实对话列表（示例会话不参与判断）
   const hasEmptyConversation = conversationList.value.some(
-    (item) => (item.messageCount ?? 0) === 0
+    (item) => !item.isDemo && (item.messageCount ?? 0) === 0
   )
   if (hasEmptyConversation) {
     ElMessage.warning('当前存在未使用的对话，请先发送消息后再新建对话。')
-    return
+    return null
   }
 
-  // 第三步：发起异步请求之前立即加锁
   isCreatingConversation.value = true
 
   try {
     const response = await createConversation()
     const conversation = response.data.data
     conversationList.value.unshift(conversation)
-    await selectConversation(conversation.id)
+    return conversation.id
   } catch (err) {
     console.error('新建对话失败：', err)
     ElMessage.error('创建对话失败，请稍后重试。')
+    return null
   } finally {
-    // 第五步：无论成功失败都释放状态锁
     isCreatingConversation.value = false
   }
 }
 
-// 删除对话（若删除的是当前对话，自动切换到其他已有对话）
+// 新建对话并进入空白聊天页
+async function handleCreateConversation() {
+  const id = await createRealConversation()
+  if (id !== null) await selectConversation(id)
+}
+
+// 删除真实对话（若删除的是当前对话，自动切换到其他已有对话；示例会话不可删除）
 async function handleDeleteConversation(id) {
+  if (isDemoConversation(id)) return
+
   try {
     await deleteConversation(id)
     conversationList.value = conversationList.value.filter(
@@ -139,7 +170,8 @@ async function handleDeleteConversation(id) {
       currentConversation.value = null
       messages.value = []
       error.value = ''
-      const next = conversationList.value[0]
+      // 优先切换到其他真实对话；没有真实对话时回落到第一条示例会话
+      const next = conversationList.value[0] || demoConversationList[0]
       if (next) await selectConversation(next.id)
     }
   } catch (err) {
@@ -150,7 +182,17 @@ async function handleDeleteConversation(id) {
 
 // 发送消息（SSE 流式）：乐观展示用户消息与生成中的 AI 消息，token 实时追加
 async function handleSendMessage(content) {
-  const conversationId = currentConversationId.value
+  let conversationId = currentConversationId.value
+
+  // 示例会话中发送：先自动创建真实会话并切换过去，再走正常发送流程
+  // 创建失败时已提示错误并保留输入内容，不会把示例消息写入数据库
+  if (conversationId && isDemoConversation(conversationId)) {
+    const newId = await createRealConversation()
+    if (newId === null) return
+    await selectConversation(newId)
+    conversationId = newId
+  }
+
   if (!conversationId || generating.value) return
 
   const seq = requestSeq
@@ -241,9 +283,9 @@ function handleStopGeneration() {
   stopAbortController?.abort()
 }
 
-// 持久化最近选中的对话 ID（刷新后恢复）
+// 持久化最近选中的真实对话 ID（刷新后恢复；示例会话 ID 不写入，避免请求不存在的会话）
 watch(currentConversationId, (id) => {
-  if (id) localStorage.setItem(STORAGE_KEY, String(id))
+  if (typeof id === 'number') localStorage.setItem(STORAGE_KEY, String(id))
   else localStorage.removeItem(STORAGE_KEY)
 })
 
@@ -252,16 +294,23 @@ watch(sidebarOpen, (open) => {
   localStorage.setItem(SIDEBAR_KEY, String(open))
 })
 
-// 页面加载：获取对话列表，并恢复最近一次选中的有效对话
+// 页面加载：获取真实对话列表；无真实历史时默认选中第一条示例会话
 onMounted(async () => {
   await loadConversations()
 
   const savedId = localStorage.getItem(STORAGE_KEY)
-  if (!savedId) return
-  const exists = conversationList.value.some(
-    (item) => String(item.id) === savedId
-  )
-  if (exists) await selectConversation(Number(savedId))
+  if (savedId) {
+    const exists = conversationList.value.some(
+      (item) => String(item.id) === savedId
+    )
+    if (exists) await selectConversation(Number(savedId))
+    return
+  }
+
+  // 没有真实历史时，默认选中第一条示例会话
+  if (conversationList.value.length === 0 && demoConversationList.length > 0) {
+    await selectConversation(demoConversationList[0].id)
+  }
 })
 </script>
 
@@ -270,6 +319,7 @@ onMounted(async () => {
     <ChatSidebar
       :class="{ 'is-open': sidebarOpen, 'is-collapsed': !sidebarOpen }"
       :conversations="conversationList"
+      :demo-conversations="demoConversationList"
       :active-id="currentConversationId"
       :creating="isCreatingConversation"
       @create="handleCreateConversation"
